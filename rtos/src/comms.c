@@ -20,6 +20,7 @@
 
 #include "config.h"
 #include "comms.h"
+#include "crash.h"
 #include "imu.h"
 #include "motor.h"
 
@@ -146,6 +147,8 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
                      reset_reason_text(), esp_timer_get_time() / 1000000);
             comms_send(hello);
         }
+        // and what crashed, if the last restart was a crash
+        crash_send();
         break;
 
     case WEBSOCKET_EVENT_DISCONNECTED:
@@ -161,7 +164,12 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
             memcpy(buf, e->data_ptr, e->data_len);
             buf[e->data_len] = '\0';
             ESP_LOGI(TAG, "server says: %s", buf);
-            motor_command(buf);
+            // JSON is the server talking to us (like the registration response), not a motor command.
+            // dont pass it on: handle_command would turn off the speed control without stopping the motors,
+            // and it would overwrite a real command still waiting in the mailbox
+            if (buf[0] != '{') {
+                motor_command(buf);
+            }
         }
         break;
 
@@ -178,6 +186,9 @@ static void ws_start(void)
         .path = "/",
         .transport = WEBSOCKET_TRANSPORT_OVER_TCP,
         .reconnect_timeout_ms = WS_RECONNECT_MS,
+        // without this, a close FROM the server (rejected registration, server restarting) stops the client
+        // for good and the bot goes silent until it's power cycled. with it, every close retries like a drop
+        .enable_close_reconnect = true,
         // its own task goes on core 0 with the rest of the wifi stuff
         .task_core_id_set = true,
         .task_core_id = COMMS_CORE,
@@ -250,6 +261,10 @@ void comms_start(void)
 // just drops it in the queue so motor_task never has to touch the network
 void comms_send(const char *text)
 {
+    // tof_task starts (and can report a missing sensor) before comms_start has made the queue
+    if (reply_queue == NULL) {
+        return;
+    }
     char buf[MSG_LEN];
     strlcpy(buf, text, sizeof(buf));
     xQueueSend(reply_queue, buf, 0);

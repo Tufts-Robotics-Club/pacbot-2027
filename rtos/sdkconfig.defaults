@@ -35,3 +35,11 @@ CONFIG_ESP_SYSTEM_PANIC_PRINT_REBOOT=y
 CONFIG_FREERTOS_USE_TRACE_FACILITY=y
 CONFIG_FREERTOS_USE_STATS_FORMATTING_FUNCTIONS=y
 CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
+
+# our own partition table (partitions.csv): bigger app slot plus a coredump partition
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+# on a crash, save what crashed to flash so crash.c can send it to the server after the reboot
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+# write the crash report on its own stack, so a task that crashed by running out of stack can still be reported
+CONFIG_ESP_COREDUMP_STACK_SIZE=2048

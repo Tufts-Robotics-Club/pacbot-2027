@@ -7,6 +7,7 @@
 #include "motor.h"
 #include "comms.h"
 #include "stats.h"
+#include "crash.h"
 
 void app_main(void)
 {
@@ -16,6 +17,9 @@ void app_main(void)
         err = nvs_flash_init();
     }
     ESP_ERROR_CHECK(err);
+
+    // if the last restart was a crash, read what crashed before anything else runs
+    crash_check();
 
     // tasks to be run
     i2c_bus_start(); // core 0

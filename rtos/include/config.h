@@ -25,7 +25,8 @@
 #define STACK_MOTOR   4096   // sscanf/snprintf for the motor commands need more than 2048
 #define STACK_TOF     3072
 #define STACK_IMU     3072
-#define STACK_REPLY   2048
+#define STACK_REPLY   4096   // sends everything to the server. 2048 got down to 468 free once tof was added, and
+                             // the websocket library's error logging can take a lot more than that
 #define STACK_STATS   3072   // printing floats takes more stack
 #define STACK_IMU_SEND 3072  // same reason
 
@@ -48,6 +49,29 @@
 #define MSG_LEN       128      // longest message to or from the computer (imu json is ~70)
 
 #define NUM_TOF       4        // one wall sensor per side
+
+// VL53L4CD time of flight sensors (port of the pacbot-sensors TOF-Sensor code).
+// index = the number on the tape - 1, and goes clockwise from the front like the NESW directions:
+//   tape 1 = [0] front, tape 2 = [1] right, tape 3 = [2] back, tape 4 = [3] left
+// XSHUT holds a sensor off when low. they all start at i2c address 0x29, so at boot they get turned on one at
+// a time and each one moves to its own address (0x2A..0x2D, nowhere near the imu at 0x69)
+#define TOF_XSHUT_PINS   {4, 13, 14, 15}
+#define TOF_FIRST_ADDR   0x2A
+// subtracted from each sensor's reading. from the breadboard tests against foam (tape 1..4), remeasure on the robot
+#define TOF_OFFSETS_MM   {16, 16, 18, 20}
+// lane centering (motor.c). LANE_MM is the official 7" passage. TOF_SIDE_SPAN_MM is how far apart the left and
+// right sensors are (measured 137.24 on the unfinished chassis, 12/4). they only set the starting guess for how far
+// each wall should read when centered: driving between two walls corrects it (see center_side_mm in motor.c)
+#define LANE_MM            177.8f
+#define TOF_SIDE_SPAN_MM   137.2f
+// how long each measurement takes, 10..200 ms. longer = less noise but older readings. the breadboard used 200
+// (5 a second), way too slow for driving: at 200 mm/s the robot moves 4 cm per reading. 20 ms = 50 a second
+#define TOF_BUDGET_MS    20
+#define TOF_STALE_MS     1000  // no new reading for this long = the sensor is lost
+#define TOF_RETRY_MS     1000  // how often to try bringing a lost sensor back
+
+#define SEND_TOF         1     // sends the readings to the server (shows up in console.py's panel)
+#define TOF_REPORT_HZ    5
 
 // motors on the L293D. left and right are swapped from the arduino encoder test
 // EN is the master on/off (low = both outputs off, motor coasts)
@@ -77,6 +101,6 @@
 // counts per wheel turn = 12 per motor turn x 75.81:1 gearbox (hand test gave 906-909)
 #define COUNTS_PER_REV  909.7f
 #define WHEEL_DIAM_MM   34.0f    // pololu spec (calipers read 33), fine tune later with a 1 m drive test
-#define TRACK_WIDTH_MM  152.9f   // tire center to tire center, ruler. fine tune later with a gyro spin test
+#define TRACK_WIDTH_MM  137.5f   // new chassis: ruler said 135, 3x tcw 360 came up ~20 deg short in total -> 135 x 1080/1060. check with the gyro once the imu works
 #define MM_PER_COUNT    (3.14159265f * WHEEL_DIAM_MM / COUNTS_PER_REV)   // ~0.117 mm
 #define CELL_MM         (3.5f * 25.4f)   // one maze grid cell is 3.5 in = 88.9 mm

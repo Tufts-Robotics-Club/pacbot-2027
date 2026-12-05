@@ -7,6 +7,7 @@ import asyncio
 import json
 
 import config
+import crash_decode
 import logger
 from logger import (
     print_server_message,
@@ -34,6 +35,7 @@ latest_imu = None  # newest imu reading as a dict
 imu_count = 0  # imu messages since the last rate update
 imu_rate = 0  # imu messages per second
 latest_enc = None  # newest "enc L: .. R: .." line
+latest_tof = None  # newest "tof F:.. R:.. B:.. L:.." line
 
 
 async def handle_connection(websocket):
@@ -56,22 +58,6 @@ async def handle_connection(websocket):
         client_id = registration.client_id
         role = registration.role
 
-        # Check if this client is already connected
-        if client_id in connected_clients:
-
-            reason = f"Client ID {client_id} already conected"
-
-            print_server_message(reason)
-
-            # clear it so the finally block doesn't remove the existing connection
-            client_id = None
-
-            await websocket.close(
-                code=1008,
-                reason=reason,
-            )
-            return
-
         # Validate role and expected client ID
         if role not in config.VALID_ROLES or config.CLIENT_IDS.get(role) != client_id:
 
@@ -84,6 +70,18 @@ async def handle_connection(websocket):
                 reason=reason,
             )
             return
+
+        # Same ID connecting again = the old connection is dead (the bot lost power or wifi and rebooted
+        # before our pings noticed). There's only one of each client, so trust the new one and drop the old.
+        # Rejecting it instead left the bot locked out for up to ~40 s (until the pings timed out).
+        # If two devices ever share an ID they'll keep kicking each other off, which shows up here in the log
+        old = connected_clients.get(client_id)
+        if old is not None:
+            print_server_message(f"Client {client_id} reconnected, dropping its old connection")
+            # remove it first so the old handler's finally block doesn't print a second "disconnected"
+            del connected_clients[client_id]
+            # in the background: closing a dead connection waits ~10 s for a reply that never comes
+            asyncio.create_task(old.close(code=1001, reason="replaced by a new connection"))
 
         # Register the client
         connected_clients[client_id] = websocket
@@ -135,7 +133,7 @@ async def handle_connection(websocket):
 
 # returns True if raw was imu/encoder telemetry and got stored for the panel
 def handle_bot_telemetry(raw):
-    global latest_imu, imu_count, latest_enc
+    global latest_imu, imu_count, latest_enc, latest_tof
 
     if raw.startswith("{"):
         try:
@@ -152,6 +150,10 @@ def handle_bot_telemetry(raw):
         latest_enc = raw
         return True
 
+    if raw.startswith("tof "):
+        latest_tof = raw
+        return True
+
     return False
 
 
@@ -163,6 +165,10 @@ async def process_message(client_id, raw):
     if role == "bot":
         if not handle_bot_telemetry(raw):
             print_bot_message(raw)
+            # a crash report after a restart: look up which function and line each address is
+            if raw.startswith(crash_decode.PREFIX):
+                for line in await asyncio.to_thread(crash_decode.decode, raw):
+                    print_server_message(line)
 
     elif role == "cv":
         print_cv_message(raw)
@@ -196,7 +202,7 @@ class ConsoleApp(App):
 
     CSS = """
     #status { height: 1; padding: 0 1; background: $panel; }
-    #telemetry { height: 4; padding: 0 1; border: round $accent; }
+    #telemetry { height: 5; padding: 0 1; border: round $accent; }
     #log { height: 1fr; border: round $primary; }
     """
 
@@ -211,7 +217,7 @@ class ConsoleApp(App):
         yield Static(id="status")
         yield Static(id="telemetry")
         yield RichLog(id="log", wrap=True, max_lines=5000)
-        yield Input(placeholder="command → robot   d <duty> [right] | s | x")
+        yield Input(placeholder="command → robot   n | s | e | w | 0 stop | b brake | x off | v <mm/s> | tcw/tccw <deg>")
         yield Footer()
 
     def on_mount(self):
@@ -284,7 +290,14 @@ class ConsoleApp(App):
             else Text("ENC  waiting for data", style="dim")
         )
 
-        self.telemetry.update(Text("\n").join([imu, enc]))
+        # distances in mm after the offsets. far = nothing in range, -- = sensor not answering
+        tof = (
+            Text(latest_tof.replace("tof", "TOF ", 1))
+            if latest_tof
+            else Text("TOF  waiting for data", style="dim")
+        )
+
+        self.telemetry.update(Text("\n").join([imu, enc, tof]))
 
     async def on_input_submitted(self, event: Input.Submitted):
         command = event.value.strip()
@@ -293,7 +306,7 @@ class ConsoleApp(App):
             await send_to_bot(command)
 
     async def action_stop(self):
-        await send_to_bot("0")  # "s" is south now
+        await send_to_bot("b")  # brake right now ("0" slows down first while driving straight, "s" is south)
 
     async def action_off(self):
         await send_to_bot("x")

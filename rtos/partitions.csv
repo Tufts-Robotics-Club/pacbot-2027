@@ -1,0 +1,8 @@
+# same as esp-idf's single app table, plus room for crash reports.
+# the app was at ~91% of its old 1 MB, so it gets 1.5 MB now. 4 MB flash total
+# Name,    Type, SubType,  Offset,   Size
+nvs,       data, nvs,      0x9000,   0x6000
+phy_init,  data, phy,      0xf000,   0x1000
+factory,   app,  factory,  0x10000,  0x180000
+# a crash gets saved here and sent to the server on the next boot (see crash.c)
+coredump,  data, coredump, 0x190000, 0x30000

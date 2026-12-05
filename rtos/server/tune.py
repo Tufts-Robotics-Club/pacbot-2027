@@ -5,6 +5,9 @@
 #                       then save tune_logs/step_<duty>_<time>.csv and show speed vs time
 #   vstep <mm/s> [ms]   same but the robot holds a target speed (speed control) instead of a fixed duty,
 #                       saves tune_logs/vstep_<speed>_<time>.csv and shows target vs measured speed
+#   sweep [ms]          duty step at every feedforward table duty (and a few low ones to find the deadband),
+#                       waits for enter between steps so you can carry the robot back, then prints the
+#                       steady speeds as a C table ready to paste into ff_table in motor.c
 #   anything else       sent to the robot as is (d 30, s, x ...)
 #   q                   quit
 
@@ -35,8 +38,8 @@ async def handle_robot(ws):
         async for msg in ws:
             if msg.startswith("log"):
                 log_lines.put(msg)
-            elif msg.startswith("{") or msg.startswith("enc"):
-                pass    # imu and encoder counts would drown out everything else
+            elif msg.startswith("{") or msg.startswith("enc") or msg.startswith("tof "):
+                pass    # imu, encoder counts and tof readings would drown out everything else
             else:
                 print(f"robot: {msg}")
     except Exception as e:
@@ -71,7 +74,7 @@ def send(text):
     return True
 
 
-def run_step(value, duration_ms, speed=False):
+def run_step(value, duration_ms, speed=False, show=True):
     # throw away anything left over from a cancelled test
     while not log_lines.empty():
         log_lines.get_nowait()
@@ -80,7 +83,7 @@ def run_step(value, duration_ms, speed=False):
         return
 
     rows = []
-    deadline = time.time() + (200 + duration_ms + 500) / 1000 + 3
+    deadline = time.time() + (200 + duration_ms + 800) / 1000 + 3
     while time.time() < deadline:
         try:
             line = log_lines.get(timeout=0.5)
@@ -89,15 +92,17 @@ def run_step(value, duration_ms, speed=False):
         if line == "log done":
             break
         parts = line.split()
-        # duty steps send 4 numbers, speed steps send 6 (the last two are the duty the PI chose)
-        if len(parts) in (5, 7):
+        # duty steps send 4 numbers, speed steps send 6 (the last two are the duty the PI chose),
+        # or 7 on newer firmware (the last one is how many mm the left wheel is ahead of the right),
+        # or 13 (then the encoder counts since the start and the 4 ToF distances, for recording a run)
+        if len(parts) in (5, 7, 8, 14):
             rows.append([float(p) for p in parts[1:]])
     else:
         print("test didnt finish (cancelled or lost connection), plotting what came in")
 
     if not rows:
         print("no data came back")
-        return
+        return None
 
     os.makedirs(LOG_DIR, exist_ok=True)
     prefix = "vstep" if speed else "step"
@@ -105,16 +110,76 @@ def run_step(value, duration_ms, speed=False):
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
         if speed:
-            w.writerow(["t_ms", "target_mm_per_s", "left_mm_per_s", "right_mm_per_s", "left_duty", "right_duty"][:len(rows[0])])
+            w.writerow(["t_ms", "target_mm_per_s", "left_mm_per_s", "right_mm_per_s", "left_duty", "right_duty", "left_lead_mm",
+                        "left_counts", "right_counts", "tof_front_mm", "tof_right_mm", "tof_back_mm",
+                        "tof_left_mm"][:len(rows[0])])
         else:
             w.writerow(["t_ms", "duty", "left_counts_per_s", "right_counts_per_s"])
         w.writerows(rows)
     print(f"saved {len(rows)} samples to {path}")
+    if speed and len(rows[0]) >= 7:
+        # the number that says whether it drove straight: + means the left wheel went further (veers right)
+        print(f"  left wheel ended {rows[-1][6]:+.1f} mm ahead of the right (0 = straight, + = veered right)")
 
+    if not show:
+        return rows
     if speed:
         plot_speed(rows, f"speed step: {value} mm/s for {duration_ms} ms", path.replace(".csv", ".png"))
     else:
         plot(rows, f"open loop step: {value}% for {duration_ms} ms", path.replace(".csv", ".png"))
+    return rows
+
+
+# duties the sweep runs: the low ones find where the wheels start moving, the rest are ff_table's rows
+SWEEP_DUTIES = [6, 8, 10, 12, 15, 20, 30, 40, 60, 80, 100]
+
+
+def steady_speed(rows, duty):
+    # average of the last half of the samples where the duty was on (the first half is the wheels speeding up)
+    on = [r for r in rows if r[1] == duty]
+    if not on:
+        return None
+    tail = on[len(on) // 2:]
+    return (sum(r[2] for r in tail) / len(tail), sum(r[3] for r in tail) / len(tail))
+
+
+def run_sweep(duration_ms):
+    print("put the robot on the floor where it has ~1 m to drive straight.")
+    print("before each step press enter (or type q to stop the sweep). carry it back between steps if you need to")
+    results = []
+    for duty in SWEEP_DUTIES:
+        print(f"next: {duty}% for {duration_ms} ms. enter to go > ", end="", flush=True)
+        answer = sys.stdin.readline().strip()   # same stdin the main loop reads, so no input() here
+        if answer == "q":
+            break
+        rows = run_step(duty, duration_ms, show=False)
+        if rows is None:
+            print("no data, stopping the sweep")
+            break
+        speeds = steady_speed(rows, duty)
+        if speeds is None:
+            print("  no samples at that duty came back, skipping it")
+            continue
+        left, right = speeds
+        print(f"  {duty}%: left {left:.0f}  right {right:.0f} counts/s")
+        results.append((duty, left, right))
+
+    if not results:
+        return
+
+    # the deadband row: the highest duty where both wheels still stood still (under ~1 wheel turn per 10 s)
+    still = [r for r in results if r[1] < 90 and r[2] < 90]
+    moving = [r for r in results if not (r[1] < 90 and r[2] < 90)]
+    print()
+    print("paste this over ff_table in src/motor.c (and update the battery voltage in FF_TABLE_VOLTS):")
+    print("static const ff_point_t ff_table[] = {")
+    if still:
+        print(f"    {{ {still[-1][0]:<3}, {{ {0:>4}, {0:>4} }} }},   // deadband")
+    for duty, left, right in moving:
+        print(f"    {{ {duty:<3}, {{ {left:>4.0f}, {right:>4.0f} }} }},")
+    print("};")
+    if not still:
+        print("// the lowest duty already moved the wheels: rerun with lower duties to find the deadband")
 
 
 def plot(rows, title, png_path):
@@ -144,13 +209,17 @@ def plot(rows, title, png_path):
 def plot_speed(rows, title, png_path):
     t = [r[0] for r in rows]
     has_duty = len(rows[0]) >= 6   # newer firmware also sends the duty the PI chose
-    if has_duty:
+    has_lead = len(rows[0]) >= 7   # and how far the left wheel is ahead of the right
+    if has_lead:
+        fig, (ax, duty_ax, lead_ax) = plt.subplots(3, 1, figsize=(9, 9), sharex=True,
+                                                   gridspec_kw={"height_ratios": [2, 1, 1]})
+    elif has_duty:
         fig, (ax, duty_ax) = plt.subplots(2, 1, figsize=(9, 7), sharex=True, gridspec_kw={"height_ratios": [2, 1]})
     else:
         fig, ax = plt.subplots(figsize=(9, 5))
 
-    # top: target vs measured speed. each sample covers the 20 ms before it, so the target is drawn over that interval too
-    ax.step(t, [r[1] for r in rows], where="pre", color="gray", linestyle="--", label="target speed")
+    # top: target vs measured speed. the robot sends the ramped target (see accel in motor.c). each sample covers the 20 ms before it, so the target is drawn over that interval too
+    ax.step(t, [r[1] for r in rows], where="pre", color="gray", linestyle="--", label="target speed (ramped)")
     ax.plot(t, [r[2] for r in rows], label="left speed")
     ax.plot(t, [r[3] for r in rows], label="right speed")
     ax.set_ylabel("speed (mm/s)")
@@ -163,9 +232,18 @@ def plot_speed(rows, title, png_path):
         duty_ax.plot(t, [r[4] for r in rows], label="left duty")
         duty_ax.plot(t, [r[5] for r in rows], label="right duty")
         duty_ax.set_ylabel("duty (%)")
-        duty_ax.set_xlabel("time (ms)")
         duty_ax.grid(True, alpha=0.3)
         duty_ax.legend(loc="upper right")
+        if not has_lead:
+            duty_ax.set_xlabel("time (ms)")
+
+    # bottom: left distance minus right distance. staying at 0 = drove straight, + = veering right
+    if has_lead:
+        lead_ax.plot(t, [r[6] for r in rows], color="purple")
+        lead_ax.axhline(0, color="gray", linewidth=0.8)
+        lead_ax.set_ylabel("left ahead (mm)")
+        lead_ax.set_xlabel("time (ms)")
+        lead_ax.grid(True, alpha=0.3)
     else:
         ax.set_xlabel("time (ms)")
     fig.tight_layout()
@@ -176,7 +254,7 @@ def plot_speed(rows, title, png_path):
 
 def main():
     start_server()
-    print(f"waiting for the robot on port {PORT}. type 'step <duty%> [ms]', 'vstep <mm/s> [ms]', any robot command, or q to quit")
+    print(f"waiting for the robot on port {PORT}. type 'step <duty%> [ms]', 'vstep <mm/s> [ms]', 'sweep [ms]', any robot command, or q to quit")
 
     for line in sys.stdin:
         line = line.strip()
@@ -185,6 +263,12 @@ def main():
         if line == "q":
             break
         parts = line.split()
+        if parts[0] == "sweep":
+            try:
+                run_sweep(int(parts[1]) if len(parts) > 1 else 1000)
+            except ValueError:
+                print("usage: sweep [ms]")
+            continue
         if parts[0] in ("step", "vstep"):
             speed = parts[0] == "vstep"
             try:
