@@ -854,6 +854,7 @@ static void guard_check(const tof_data_t *tof, bool have_tof)
 //   center [on / off]  lane centering with the side ToFs (no walls = no effect). alone it prints what it sees
 //   kc <x>, kci <x>    centering gains (0 = off), dont stop the motors
 //   guard on / off     collision guard (brakes if something's too close ahead/behind), doesnt stop the motors
+//   face n/e/s/w       call the way it points now that direction (doesnt move). face alone says which way
 //   show               reply with the PI gains, kh, the ramp and the guard
 static void handle_command(const char *cmd)
 {
@@ -926,6 +927,23 @@ static void handle_command(const char *cmd)
             snprintf(reply, sizeof(reply), "acc %.0f mm/s^2", accel);
         } else {
             snprintf(reply, sizeof(reply), "usage: acc 1000  (mm/s^2, 0 = no ramp)");
+        }
+        comms_send(reply);
+        return;
+    }
+    // face n/e/s/w: call whichever way the robot points right now that direction. only changes the label, the
+    // motors dont move, so it's safe mid-run. use it after tcw/tccw, picking the bot up, or an interrupted turn.
+    // "face" alone just says which way it thinks it's facing
+    if (strncmp(cmd, "face", 4) == 0) {
+        const char *dirs = "nesw";
+        const char *hit = (cmd[4] == ' ' && cmd[5] != '\0' && cmd[6] == '\0') ? strchr(dirs, cmd[5]) : NULL;
+        if (hit) {
+            facing = (dir_t)(hit - dirs);
+            snprintf(reply, sizeof(reply), "facing %c now", "NESW"[facing]);
+        } else if (cmd[4] == '\0') {
+            snprintf(reply, sizeof(reply), "facing %c", "NESW"[facing]);
+        } else {
+            snprintf(reply, sizeof(reply), "usage: face n  (or e / s / w). face alone says which way it's facing");
         }
         comms_send(reply);
         return;
